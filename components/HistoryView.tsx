@@ -7,6 +7,7 @@ import autoTable from 'jspdf-autotable';
 import * as XLSX from 'xlsx';
 import { supabase } from '../supabase';
 import { exportEquipmentInterventionsPDF } from '../utils/interventionsReport';
+import { getCostoRealForEntries } from '../utils/realCostHelper';
 import { OperativeCostModal } from './OperativeCostModal';
 
 interface HistoryViewProps {
@@ -35,6 +36,7 @@ const HistoryView: React.FC<HistoryViewProps> = ({ entries, refreshData, equipme
   const [entryForCostModal, setEntryForCostModal] = useState<MaintenanceEntry | null>(null);
   const [exportingPdfId, setExportingPdfId] = useState<string | null>(null);
   const [pdfExportError, setPdfExportError] = useState<string | null>(null);
+  const [isExportingExcel, setIsExportingExcel] = useState(false);
 
   const handleExportCarpetaPDF = async (entry: MaintenanceEntry) => {
     setPdfExportError(null);
@@ -446,6 +448,8 @@ const HistoryView: React.FC<HistoryViewProps> = ({ entries, refreshData, equipme
           const billing = valorNuevo * 0.5 * demerito * 0.0325;
           
           months[monthKey].workshops[workshopKey].entries.push({
+            entryId: entry.id,
+            entryObj: entry,
             interno: entry.equipo_id,
             marcaModelo: `${eq?.marca || ''} ${eq?.modelo || ''}`.trim(),
             uso: eq?.horas || 0,
@@ -697,117 +701,235 @@ const HistoryView: React.FC<HistoryViewProps> = ({ entries, refreshData, equipme
     setShowExportSummaryChoice(false);
   };
 
-  const handleExportManagementSummaryExcel = () => {
-    const { months, sortedMonthKeys } = getManagementSummaryData();
-    const data: any[] = [];
+  const handleExportManagementSummaryExcel = async () => {
+    setIsExportingExcel(true);
+    try {
+      const { months, sortedMonthKeys } = getManagementSummaryData();
+      const data: any[] = [];
 
-    // Header Info
-    data.push(['Resumen de Gestión - GEyT']);
-    data.push([`Fecha de Emisión: ${new Date().toLocaleDateString('es-AR')}`]);
-    data.push(['* Nota: No se computan aquellos equipos cuya estadía registrada sea de cero (0) días.']);
-    data.push([]);
+      const workshopKeys = ['pesados', 'camiones', 'livianos', 'contenedores', 'alquilados'] as const;
 
-    const workshopLabels = {
-      pesados: 'Taller Pesados',
-      camiones: 'Taller Camiones',
-      livianos: 'Taller Livianos',
-      contenedores: 'Taller Contenedores'
-    };
+      // Recopilar todos los ingresos para obtener su evaluación de costos reales (Carpeta de Arrastre)
+      const allSummaryEntries: MaintenanceEntry[] = [];
+      sortedMonthKeys.forEach(key => {
+        const monthData = months[key];
+        workshopKeys.forEach(wKey => {
+          monthData.workshops[wKey].entries.forEach((e: any) => {
+            if (e.entryObj) allSummaryEntries.push(e.entryObj);
+          });
+        });
+      });
 
-    sortedMonthKeys.forEach(key => {
-      const monthData = months[key];
-      data.push([monthData.label]);
+      const costoRealMap = await getCostoRealForEntries(allSummaryEntries);
+
+      // Header Info
+      data.push(['Resumen de Gestión - GEyT']);
+      data.push([`Fecha de Emisión: ${new Date().toLocaleDateString('es-AR')}`]);
+      data.push(['* Nota: No se computan aquellos equipos cuya estadía registrada sea de cero (0) días.']);
       data.push([]);
 
-      (['pesados', 'camiones', 'livianos', 'contenedores', 'alquilados'] as const).forEach(wKey => {
-        const wData = monthData.workshops[wKey];
-        if (wData.entries.length === 0) return;
+      const workshopLabels: Record<typeof workshopKeys[number], string> = {
+        pesados: 'Taller Pesados',
+        camiones: 'Taller Camiones',
+        livianos: 'Taller Livianos',
+        contenedores: 'Taller Contenedores',
+        alquilados: 'Equipos Alquilados'
+      };
 
-        data.push([workshopLabels[wKey]]);
-        data.push(['Interno', 'Marca y Modelo', 'Hs/Km', 'Año', 'Fecha Operativo', 'Estadía', 'Repar.', 'Repue.', 'Prueb.', 'Facturación Disp.']);
-        
-        wData.entries.forEach((e: any) => {
+      sortedMonthKeys.forEach(key => {
+        const monthData = months[key];
+        data.push([monthData.label]);
+        data.push([]);
+
+        let monthTotalRepuestos = 0;
+        let monthTotalSott = 0;
+        let monthTotalMO = 0;
+        let monthCostoTotal = 0;
+
+        workshopKeys.forEach(wKey => {
+          const wData = monthData.workshops[wKey];
+          if (wData.entries.length === 0) return;
+
+          data.push([workshopLabels[wKey]]);
           data.push([
-            e.interno,
-            e.marcaModelo,
-            e.uso,
-            e.year,
-            e.fechaOperativo,
-            e.totalDays,
-            e.repairDays,
-            e.partsDays,
-            e.testingDays,
-            e.billing
+            'Interno',
+            'Marca y Modelo',
+            'Hs/Km',
+            'Año',
+            'Fecha Operativo',
+            'Estadía',
+            'Repar.',
+            'Repue.',
+            'Prueb.',
+            'Facturación Disp.',
+            'Total Repuestos',
+            'Total SOTT',
+            'Total MO',
+            'Costo Total'
           ]);
+
+          const firstDataExcelRow = data.length + 1;
+          let workshopTotalRepuestos = 0;
+          let workshopTotalSott = 0;
+          let workshopTotalMO = 0;
+          let workshopCostoTotal = 0;
+
+          wData.entries.forEach((e: any) => {
+            const costoReal = e.entryId ? costoRealMap[e.entryId] : undefined;
+            const totalRepuestos = Number(costoReal?.subtotal_rc) || 0;
+            const totalSott = Number(costoReal?.subtotal_sott) || 0;
+            const totalMO = Number(costoReal?.costo_mano_obra) || 0;
+            const costoTotal = totalRepuestos + totalSott + totalMO;
+
+            workshopTotalRepuestos += totalRepuestos;
+            workshopTotalSott += totalSott;
+            workshopTotalMO += totalMO;
+            workshopCostoTotal += costoTotal;
+
+            const currentExcelRow = data.length + 1;
+            data.push([
+              e.interno,
+              e.marcaModelo,
+              e.uso,
+              e.year,
+              e.fechaOperativo,
+              e.totalDays,
+              e.repairDays,
+              e.partsDays,
+              e.testingDays,
+              e.billing,
+              totalRepuestos,
+              totalSott,
+              totalMO,
+              { t: 'n', f: `SUM(K${currentExcelRow}:M${currentExcelRow})`, v: costoTotal }
+            ]);
+          });
+
+          const lastDataExcelRow = data.length;
+          const subtotalExcelRow = data.length + 1;
+
+          monthTotalRepuestos += workshopTotalRepuestos;
+          monthTotalSott += workshopTotalSott;
+          monthTotalMO += workshopTotalMO;
+          monthCostoTotal += workshopCostoTotal;
+
+          data.push([
+            'SUBTOTAL TALLER',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            wData.billing,
+            { t: 'n', f: `SUM(K${firstDataExcelRow}:K${lastDataExcelRow})`, v: workshopTotalRepuestos },
+            { t: 'n', f: `SUM(L${firstDataExcelRow}:L${lastDataExcelRow})`, v: workshopTotalSott },
+            { t: 'n', f: `SUM(M${firstDataExcelRow}:M${lastDataExcelRow})`, v: workshopTotalMO },
+            { t: 'n', f: `SUM(K${subtotalExcelRow}:M${subtotalExcelRow})`, v: workshopCostoTotal }
+          ]);
+          data.push([]);
         });
-        
-        data.push(['SUBTOTAL TALLER', '', '', '', '', '', '', '', '', wData.billing]);
+
+        const monthTotalExcelRow = data.length + 1;
+        data.push([
+          `TOTAL MES ${monthData.label}`,
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          monthData.monthTotalBilling,
+          monthTotalRepuestos,
+          monthTotalSott,
+          monthTotalMO,
+          { t: 'n', f: `SUM(K${monthTotalExcelRow}:M${monthTotalExcelRow})`, v: monthCostoTotal }
+        ]);
+        data.push([]);
         data.push([]);
       });
 
-      data.push([`TOTAL MES ${monthData.label}`, '', '', '', '', '', '', '', '', monthData.monthTotalBilling]);
-      data.push([]);
-      data.push([]);
-    });
+      // Dashboard Info
+      data.push(['Indicadores Generales (Dashboard)']);
+      data.push(['Indicador', 'Valor', 'Descripción']);
+      
+      // Re-calculating dashboard stats (same logic as PDF)
+      const totalEntries = entries.length;
+      let totalStayDaysAcrossAll = 0;
+      let totalRepairDays = 0;
+      let totalPartsDays = 0;
+      let entriesWithStay = 0;
+      const todayReport = new Date();
+      todayReport.setHours(0, 0, 0, 0);
+      const todayStrISO = todayReport.toISOString().split('T')[0];
+      let operativeCount = 0;
+      let waitingPartsCount = 0;
+      let currentlyInWorkshop = 0;
 
-    // Dashboard Info
-    data.push(['Indicadores Generales (Dashboard)']);
-    data.push(['Indicador', 'Valor', 'Descripción']);
-    
-    // Re-calculating dashboard stats (same logic as PDF)
-    const totalEntries = entries.length;
-    let totalStayDaysAcrossAll = 0;
-    let totalRepairDays = 0;
-    let totalPartsDays = 0;
-    let entriesWithStay = 0;
-    const todayReport = new Date();
-    todayReport.setHours(0, 0, 0, 0);
-    const todayStrISO = todayReport.toISOString().split('T')[0];
-    let operativeCount = 0;
-    let waitingPartsCount = 0;
-    let currentlyInWorkshop = 0;
+      const getDiffDays = (d1: string, d2: string) => {
+        const start = new Date(d1 + 'T00:00:00');
+        const end = new Date(d2 + 'T00:00:00');
+        return Math.max(0, Math.floor((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)));
+      };
 
-    const getDiffDays = (d1: string, d2: string) => {
-      const start = new Date(d1 + 'T00:00:00');
-      const end = new Date(d2 + 'T00:00:00');
-      return Math.max(0, Math.floor((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)));
-    };
+      entries.forEach(entry => {
+        const estado = entry.estado || 'REPARACION';
+        const isCurrentlyOperative = estado === 'OPERATIVO';
+        const stayDays = getDiffDays(entry.fecha_ingreso, isCurrentlyOperative ? (entry.fecha_salida || todayStrISO) : todayStrISO);
+        totalStayDaysAcrossAll += stayDays;
+        if (stayDays > 0) {
+          entriesWithStay++;
+          totalRepairDays += Number(entry.estadia_reparacion || 0);
+          totalPartsDays += Number(entry.estadia_compras || 0);
+        }
+        if (isCurrentlyOperative) {
+          operativeCount++;
+        } else {
+          currentlyInWorkshop++;
+          if (estado === 'COMPRAS') waitingPartsCount++;
+        }
+      });
 
-    entries.forEach(entry => {
-      const estado = entry.estado || 'REPARACION';
-      const isCurrentlyOperative = estado === 'OPERATIVO';
-      const stayDays = getDiffDays(entry.fecha_ingreso, isCurrentlyOperative ? (entry.fecha_salida || todayStrISO) : todayStrISO);
-      totalStayDaysAcrossAll += stayDays;
-      if (stayDays > 0) {
-        entriesWithStay++;
-        totalRepairDays += Number(entry.estadia_reparacion || 0);
-        totalPartsDays += Number(entry.estadia_compras || 0);
-      }
-      if (isCurrentlyOperative) {
-        operativeCount++;
-      } else {
-        currentlyInWorkshop++;
-        if (estado === 'COMPRAS') waitingPartsCount++;
-      }
-    });
+      const avgStay = totalEntries > 0 ? (totalStayDaysAcrossAll / totalEntries).toFixed(2) : "0.00";
+      const avgRepairDays = entriesWithStay > 0 ? (totalRepairDays / entriesWithStay).toFixed(2) : "0.00";
+      const avgPartsDays = entriesWithStay > 0 ? (totalPartsDays / entriesWithStay).toFixed(2) : "0.00";
 
-    const avgStay = totalEntries > 0 ? (totalStayDaysAcrossAll / totalEntries).toFixed(2) : "0.00";
-    const avgRepairDays = entriesWithStay > 0 ? (totalRepairDays / entriesWithStay).toFixed(2) : "0.00";
-    const avgPartsDays = entriesWithStay > 0 ? (totalPartsDays / entriesWithStay).toFixed(2) : "0.00";
+      data.push(['Estadía Promedio', `${avgStay} días`, 'Suma(estadías) / total ingresos']);
+      data.push(['Equipos en Taller', currentlyInWorkshop, 'Maquinaria fuera de servicio hoy']);
+      data.push(['Esperando Repuestos', waitingPartsCount, 'Equipos con estado "COMPRAS"']);
+      data.push(['Promedio en Reparación', `${avgRepairDays} días`, 'Suma(estadía_reparación) / equipos intervenidos']);
+      data.push(['Promedio Espera Repuestos', `${avgPartsDays} días`, 'Suma(estadía_compras) / equipos intervenidos']);
+      data.push(['Operativos', operativeCount, 'Equipos con service finalizado']);
 
-    data.push(['Estadía Promedio', `${avgStay} días`, 'Suma(estadías) / total ingresos']);
-    data.push(['Equipos en Taller', currentlyInWorkshop, 'Maquinaria fuera de servicio hoy']);
-    data.push(['Esperando Repuestos', waitingPartsCount, 'Equipos con estado "COMPRAS"']);
-    data.push(['Promedio en Reparación', `${avgRepairDays} días`, 'Suma(estadía_reparación) / equipos intervenidos']);
-    data.push(['Promedio Espera Repuestos', `${avgPartsDays} días`, 'Suma(estadía_compras) / equipos intervenidos']);
-    data.push(['Operativos', operativeCount, 'Equipos con service finalizado']);
-
-    const ws = XLSX.utils.aoa_to_sheet(data);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Resumen de Gestión");
-    
-    XLSX.writeFile(wb, `resumen_gestion_${new Date().toLocaleDateString('es-AR').replace(/\//g, '-')}.xlsx`);
-    setShowExportSummaryChoice(false);
+      const ws = XLSX.utils.aoa_to_sheet(data);
+      ws['!cols'] = [
+        { wch: 16 },
+        { wch: 28 },
+        { wch: 10 },
+        { wch: 8 },
+        { wch: 15 },
+        { wch: 10 },
+        { wch: 9 },
+        { wch: 9 },
+        { wch: 9 },
+        { wch: 18 },
+        { wch: 16 },
+        { wch: 14 },
+        { wch: 14 },
+        { wch: 15 }
+      ];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "Resumen de Gestión");
+      
+      XLSX.writeFile(wb, `resumen_gestion_${new Date().toLocaleDateString('es-AR').replace(/\//g, '-')}.xlsx`);
+      setShowExportSummaryChoice(false);
+    } finally {
+      setIsExportingExcel(false);
+    }
   };
 
   const handleSaveEditEntry = async (entryId: string) => {
@@ -858,14 +980,14 @@ const HistoryView: React.FC<HistoryViewProps> = ({ entries, refreshData, equipme
   return (
     <div className="space-y-6">
       {pdfExportError && (
-        <div className="bg-red-50 border border-red-200 text-red-800 px-4 py-3 rounded-xl flex items-center justify-between gap-3 shadow-sm">
-          <div className="flex items-center gap-2 text-xs font-bold">
-            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+        <div className="fixed bottom-5 right-5 z-[80] max-w-md bg-red-50 border-2 border-red-300 text-red-900 px-4 py-3.5 rounded-2xl flex items-start justify-between gap-3 shadow-2xl animate-in fade-in slide-in-from-bottom-4 duration-200">
+          <div className="flex items-start gap-2.5 text-xs font-bold leading-relaxed">
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
             <span>{pdfExportError}</span>
           </div>
           <button
             onClick={() => setPdfExportError(null)}
-            className="text-red-500 hover:text-red-700 p-1 rounded-lg"
+            className="text-red-500 hover:text-red-700 p-1 rounded-lg shrink-0"
             title="Cerrar aviso"
           >
             <X className="w-4 h-4" />
@@ -973,13 +1095,20 @@ const HistoryView: React.FC<HistoryViewProps> = ({ entries, refreshData, equipme
 
                 <button 
                   onClick={handleExportManagementSummaryExcel}
-                  className="flex items-center gap-4 p-5 rounded-2xl border-2 border-slate-100 hover:border-green-500 bg-white hover:bg-green-50/30 transition-all group"
+                  disabled={isExportingExcel}
+                  className="flex items-center gap-4 p-5 rounded-2xl border-2 border-slate-100 hover:border-green-500 bg-white hover:bg-green-50/30 transition-all group disabled:opacity-60"
                 >
                   <div className="p-3 bg-green-100 rounded-xl text-green-600 transition-transform group-hover:scale-110">
-                    <Download className="w-6 h-6" />
+                    {isExportingExcel ? (
+                      <Loader2 className="w-6 h-6 animate-spin" />
+                    ) : (
+                      <Download className="w-6 h-6" />
+                    )}
                   </div>
                   <div className="text-left">
-                    <p className="text-sm font-black text-slate-800 uppercase tracking-tight">Hoja de Cálculo (Excel)</p>
+                    <p className="text-sm font-black text-slate-800 uppercase tracking-tight">
+                      {isExportingExcel ? 'Generando Excel...' : 'Hoja de Cálculo (Excel)'}
+                    </p>
                     <p className="text-[10px] text-slate-500 font-bold uppercase">Archivo para análisis de datos</p>
                   </div>
                 </button>

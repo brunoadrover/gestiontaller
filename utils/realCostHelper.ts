@@ -367,3 +367,114 @@ export const calculateTotalCostoReal = (
     costoTotalReal
   };
 };
+
+export const getCostoRealForEntries = async (
+  entries: MaintenanceEntry[]
+): Promise<Record<string, CostoRealIntervencion>> => {
+  const result: Record<string, CostoRealIntervencion> = {};
+  if (!entries || entries.length === 0) return result;
+
+  const missingIds: string[] = [];
+
+  for (const entry of entries) {
+    if (!entry?.id) continue;
+
+    if (entry.costo_real) {
+      result[entry.id] = entry.costo_real;
+      continue;
+    }
+
+    try {
+      const cached = localStorage.getItem(`costo_real_${entry.id}`);
+      if (cached) {
+        result[entry.id] = JSON.parse(cached) as CostoRealIntervencion;
+        continue;
+      }
+    } catch (e) {
+      // ignore localStorage read error
+    }
+
+    missingIds.push(entry.id);
+  }
+
+  // Consultar Supabase en lotes para los ingresos sin caché local
+  if (missingIds.length > 0) {
+    const chunkSize = 200;
+    for (let i = 0; i < missingIds.length; i += chunkSize) {
+      const chunk = missingIds.slice(i, i + chunkSize);
+      try {
+        const { data, error } = await supabase
+          .from('evaluacion_ingresos_taller')
+          .select('ingresos_taller_id, costo_repuesto_real, costo_sott_real, costo_total_real, costo_real_data')
+          .in('ingresos_taller_id', chunk);
+
+        if (!error && Array.isArray(data)) {
+          data.forEach((row: any) => {
+            if (!row?.ingresos_taller_id) return;
+            if (row.costo_real_data) {
+              result[row.ingresos_taller_id] = row.costo_real_data as CostoRealIntervencion;
+            } else if (
+              row.costo_repuesto_real !== null ||
+              row.costo_sott_real !== null ||
+              row.costo_total_real !== null
+            ) {
+              const rc = Number(row.costo_repuesto_real) || 0;
+              const sott = Number(row.costo_sott_real) || 0;
+              const total = Number(row.costo_total_real) || (rc + sott);
+              const mo = Math.max(0, total - rc - sott);
+              result[row.ingresos_taller_id] = {
+                ingreso_id: row.ingresos_taller_id,
+                items: [],
+                precio_mano_obra_hr: 11,
+                estadia_total_dias: 0,
+                horas_mano_obra: 0,
+                costo_mano_obra: mo,
+                subtotal_rc: rc,
+                subtotal_sott: sott,
+                costo_total_real: rc + sott + mo,
+                fecha_computo: new Date().toLocaleDateString('en-CA')
+              };
+            }
+          });
+        }
+      } catch (e) {
+        console.warn('Error consultando costos reales en Supabase:', e);
+      }
+    }
+  }
+
+  // Fallback idéntico a la Carpeta de Arrastre para los que aún no tienen registro guardado
+  const todayStr = new Date().toLocaleDateString('en-CA');
+  for (const entry of entries) {
+    if (!entry?.id || result[entry.id]) continue;
+
+    const extractedItems = extractRcandSottFromActions(entry.acciones_taller || []);
+    const defaultHourlyRate = 11;
+    const repairDays = getRepairDays(entry, entry.fecha_salida);
+    const calc = calculateTotalCostoReal(extractedItems, repairDays, defaultHourlyRate);
+
+    const start = new Date(entry.fecha_ingreso + 'T00:00:00');
+    const end = new Date((entry.fecha_salida || todayStr) + 'T00:00:00');
+    const totalStayDays =
+      isNaN(start.getTime()) || isNaN(end.getTime())
+        ? 0
+        : Math.max(0, Math.floor((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)));
+
+    result[entry.id] = {
+      ingreso_id: entry.id,
+      items: extractedItems,
+      precio_mano_obra_hr: defaultHourlyRate,
+      estadia_total_dias: totalStayDays,
+      dias_reparacion: repairDays,
+      horas_mano_obra: calc.horasManoObra,
+      costo_mano_obra: calc.costoManoObra,
+      subtotal_rc: calc.subtotalRc,
+      subtotal_sott: calc.subtotalSott,
+      costo_total_real: calc.costoTotalReal,
+      fecha_computo: todayStr
+    };
+  }
+
+  return result;
+};
+

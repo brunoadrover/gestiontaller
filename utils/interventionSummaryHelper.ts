@@ -450,16 +450,23 @@ const polishSpanishWorkshopText = (text: string): string => {
   return out;
 };
 
-export const cleanWorkshopActionText = (rawText: string | null | undefined): string => {
+type ActionGroupKind = 'trabajo' | 'pedido_repuestos' | 'recepcion_repuestos' | 'terceros';
+
+interface CleanedActionItem {
+  kind: ActionGroupKind;
+  text: string;
+}
+
+const cleanAndClassifyWorkshopAction = (rawText: string | null | undefined): CleanedActionItem | null => {
   const sanitized = sanitizePdfText(rawText);
-  if (!sanitized) return '';
+  if (!sanitized) return null;
 
   // Excluir mensajes automáticos de cambio de estado o sincronización
   if (
     /^cambio\s+de\s+estado\s+a\s*:/i.test(sanitized) ||
     /^sincronizaci[oó]n\s+diaria\s+de\s+estad[ií]a$/i.test(sanitized)
   ) {
-    return '';
+    return null;
   }
 
   let text = sanitized;
@@ -467,27 +474,23 @@ export const cleanWorkshopActionText = (rawText: string | null | undefined): str
   // Quitar metadatos de monto agregados al sincronizar costos
   text = text.replace(/\(\s*monto\s*:\s*(?:USD|\$)?\s*[0-9.,]+\s*\)/gi, ' ');
 
-  // Detectar si era un pedido de repuestos o entrega de repuestos
-  const isPedidoRepuestos = /^\s*pedidos?\s+de\s+repuestos?\b/i.test(text);
+  // Detectar categoría original antes de limpiar prefijos y etiquetas
+  const isPedidoRepuestos =
+    /^\s*pedidos?\s+de\s+repuestos?\b/i.test(text) ||
+    /\b(?:R\.\s*C\.|R\.C\.|RC)(?=\s|[:#\-.,;()/]|$)/i.test(text);
   const isRepuestosEntregados = /^\s*repuestos?\s+entregados?\s*:?/i.test(text);
+  const isTerceros = /(?:\bSOTT\b|\bSOOT\b|\bO\.?\s*T\.?\b(?=\s*(?:N[°ºo.]?|nro\.?|#|:|-)?\s*\d+))/i.test(text);
 
-  // Quitar prefijo predefinido "Avance:" / "Avances:" / "Avance -"
-  text = text.replace(/^\s*avances?\s*[:\-–—.]*\s*/i, '');
-
-  // Quitar prefijo "Pedido de repuestos" temporalmente para limpiar RC y número con precisión
-  if (isPedidoRepuestos) {
-    text = text.replace(/^\s*pedidos?\s+de\s+repuestos?\s*[:\-–—]?\s*/i, '');
-  } else if (isRepuestosEntregados) {
-    text = text.replace(/^\s*repuestos?\s+entregados?\s*[:\-–—]?\s*/i, '');
-  }
+  // Quitar prefijos predefinidos
+  text = text
+    .replace(/^\s*avances?\s*[:\-–—.]*\s*/i, '')
+    .replace(/^\s*pedidos?\s+de\s+repuestos?\s*[:\-–—]?\s*/i, '')
+    .replace(/^\s*repuestos?\s+entregados?\s*[:\-–—]?\s*/i, '');
 
   // Eliminar "RC", "R.C.", "SOTT", "SOOT", "O.T." y los números/códigos asociados a ellos
   text = text
-    // "por RC 1234", "con SOTT N° 456", "según R.C.: 123/25"
     .replace(/\b(?:por|con|seg[uú]n|de|en)?\s*(?:R\.\s*C\.|R\.C\.|RC|SOTT|SOOT|O\.\s*T\.|O\.T\.)(?=\s|[:#\-.,;()/]|$)(?:\s*(?:N[°ºo.]?|nro\.?|#|:|-))*\s*(?:\d+[0-9A-Za-z\/-]*|-)?/gi, ' ')
-    // "OT 1234" o "OT: 1234" (solo cuando tiene separador o número para evitar falsos positivos)
     .replace(/\b(?:por|con|seg[uú]n|de|en)?\s*OT\b\s*(?:(?:N[°ºo.]?|nro\.?|#|:|-)\s*)?\d+[0-9A-Za-z\/-]*/gi, ' ')
-    // Palabra "Avance" suelta seguida de dos puntos en el medio del texto
     .replace(/\bavances?\s*:/gi, ' ');
 
   // Limpiar conectores colgantes que quedaron tras quitar RC/SOTT
@@ -498,15 +501,38 @@ export const cleanWorkshopActionText = (rawText: string | null | undefined): str
     .replace(/\s{2,}/g, ' ')
     .trim();
 
-  if (isPedidoRepuestos) {
-    text = text ? `solicitud de repuestos (${text})` : 'solicitud de repuestos';
-  } else if (isRepuestosEntregados) {
-    text = text ? `recepción de repuestos (${text})` : 'recepción de repuestos';
+  const polished = polishSpanishWorkshopText(text);
+  if (!polished || polished === '-') {
+    if (isPedidoRepuestos) {
+      return { kind: 'pedido_repuestos', text: 'repuestos generales' };
+    }
+    if (isRepuestosEntregados) {
+      return { kind: 'recepcion_repuestos', text: 'repuestos solicitados' };
+    }
+    if (isTerceros) {
+      return { kind: 'terceros', text: 'servicio técnico especializado' };
+    }
+    return null;
   }
 
-  if (!text) return '';
+  let kind: ActionGroupKind = 'trabajo';
+  if (isRepuestosEntregados) {
+    kind = 'recepcion_repuestos';
+  } else if (isPedidoRepuestos) {
+    kind = 'pedido_repuestos';
+  } else if (isTerceros) {
+    kind = 'terceros';
+  }
 
-  return polishSpanishWorkshopText(text);
+  return { kind, text: polished };
+};
+
+export const cleanWorkshopActionText = (rawText: string | null | undefined): string => {
+  const item = cleanAndClassifyWorkshopAction(rawText);
+  if (!item) return '';
+  if (item.kind === 'pedido_repuestos') return `solicitud de repuestos (${item.text})`;
+  if (item.kind === 'recepcion_repuestos') return `recepción de repuestos (${item.text})`;
+  return item.text;
 };
 
 const canonicalizeForDedup = (text: string): string =>
@@ -551,7 +577,7 @@ export const deduplicateInterventionActions = (actions: string[]): string[] => {
         existing.canonical === canonical ||
         existing.canonical.includes(canonical) ||
         canonical.includes(existing.canonical) ||
-        tokenJaccardSimilarity(existing.tokens, tokens) >= 0.78
+        tokenJaccardSimilarity(existing.tokens, tokens) >= 0.68
       ) {
         duplicateIdx = i;
         break;
@@ -635,6 +661,67 @@ export const formatSpanishList = (items: string[]): string => {
   return `${items.slice(0, -1).join(', ')}${conjunction}${last}`;
 };
 
+const buildGroupedNarrativeSegments = (sortedActions: MaintenanceAction[]) => {
+  const rawByKind: Record<ActionGroupKind, string[]> = {
+    trabajo: [],
+    pedido_repuestos: [],
+    recepcion_repuestos: [],
+    terceros: [],
+  };
+
+  for (const act of sortedActions) {
+    const classified = cleanAndClassifyWorkshopAction(act.descripcion);
+    if (classified) {
+      rawByKind[classified.kind].push(classified.text);
+    }
+  }
+
+  const trabajos = deduplicateInterventionActions(rawByKind.trabajo);
+  const pedidos = deduplicateInterventionActions(rawByKind.pedido_repuestos);
+  const recepciones = deduplicateInterventionActions(rawByKind.recepcion_repuestos);
+  const terceros = deduplicateInterventionActions(rawByKind.terceros);
+
+  const segments: string[] = [];
+
+  if (trabajos.length > 0) {
+    // Si algún avance tiene comas internas, usar '; ' para evitar ambigüedad
+    const hasInternalPunct = trabajos.some((t) => t.includes(','));
+    const joinedTrabajos = hasInternalPunct ? trabajos.join('; ') : formatSpanishList(trabajos);
+    segments.push(joinedTrabajos);
+  }
+
+  if (pedidos.length > 0) {
+    segments.push(`la gestión y solicitud de repuestos (${formatSpanishList(pedidos)})`);
+  }
+
+  if (recepciones.length > 0) {
+    segments.push(`la recepción e incorporación de repuestos (${formatSpanishList(recepciones)})`);
+  }
+
+  if (terceros.length > 0) {
+    segments.push(`trabajos especializados con asistencia de terceros (${formatSpanishList(terceros)})`);
+  }
+
+  return {
+    trabajosCount: trabajos.length,
+    pedidosCount: pedidos.length,
+    recepcionesCount: recepciones.length,
+    tercerosCount: terceros.length,
+    totalSegments: segments.length,
+    combinedNarrative: formatSpanishList(segments),
+  };
+};
+
+const cleanFaultOrRemarks = (raw: string | null | undefined): string => {
+  const sanitized = sanitizePdfText(raw);
+  if (!sanitized) return '';
+  if (/^(?:-|n\/d|sin\s+informe|sin\s+datos|ninguna|no\s+especifica)$/i.test(sanitized)) {
+    return '';
+  }
+  const polished = polishSpanishWorkshopText(sanitized);
+  return polished.length >= 3 ? polished : '';
+};
+
 export interface InterventionSummaryParams {
   entry: MaintenanceEntry;
   workshopName: string;
@@ -661,28 +748,21 @@ export const buildInterventionSummaryParagraph = ({
     ? `el ${cleanWorkshop}`
     : `el taller ${cleanWorkshop}`;
 
-  // 1. Limpiar y deduplicar los avances técnicos
-  const cleanedActions = sortedActions
-    .map((a) => cleanWorkshopActionText(a.descripcion))
-    .filter(Boolean);
-  const uniqueActions = deduplicateInterventionActions(cleanedActions);
-
-  let interventionsSentence = '';
-  if (uniqueActions.length > 0) {
-    interventionsSentence = `Entre los días ${fechaIngresoFormatted} y ${fechaFinFormatted}, para el equipo ${entry.equipo_id}, se registraron las siguientes intervenciones en ${workshopPhrase}: ${uniqueActions.join('; ')}.`;
-  } else {
-    interventionsSentence = `Entre los días ${fechaIngresoFormatted} y ${fechaFinFormatted}, para el equipo ${entry.equipo_id}, no se registraron intervenciones específicas detalladas en ${workshopPhrase}.`;
-  }
-
-  // 2. Colaboradores únicos
+  const grouped = buildGroupedNarrativeSegments(sortedActions);
   const collaborators = extractUniqueCollaborators(sortedActions);
+  const faultText = cleanFaultOrRemarks(entry.informe_fallas);
+  const remarksText = cleanFaultOrRemarks(entry.observaciones);
+  const isOperative = entry.estado === 'OPERATIVO' || Boolean(entry.fecha_salida);
+
+  // Colaboradores con redacción coherente
   let collaboratorsSentence = '';
-  if (collaborators.length > 0) {
-    const label = collaborators.length === 1 ? 'el colaborador' : 'los colaboradores';
-    collaboratorsSentence = ` Los avances fueron registrados por ${label}: ${formatSpanishList(collaborators)}.`;
+  if (collaborators.length === 1) {
+    collaboratorsSentence = `El registro y seguimiento de estos avances estuvo a cargo de ${collaborators[0]}.`;
+  } else if (collaborators.length > 1) {
+    collaboratorsSentence = `Los avances fueron registrados por los colaboradores: ${formatSpanishList(collaborators)}.`;
   }
 
-  // 3. Distribución de la estadía
+  // Desglose de estadía adaptativo manteniendo días esperando repuestos y días en reparación
   const safeParts = Math.max(0, Math.round(partsWaitDays || 0));
   const safeRepair = Math.max(0, Math.round(repairDays || 0));
   const safeTesting = Math.max(0, Math.round(testingDays || 0));
@@ -691,71 +771,49 @@ export const buildInterventionSummaryParagraph = ({
   const repairLabel = `${safeRepair} ${safeRepair === 1 ? 'día' : 'días'}`;
   const testingExtra =
     safeTesting > 0
-      ? `, además de ${safeTesting} ${safeTesting === 1 ? 'día' : 'días'} en prueba`
+      ? `, además de ${safeTesting} ${safeTesting === 1 ? 'día' : 'días'} en etapa de prueba`
       : '';
 
-  const staySentence = ` La estadía en taller estuvo dividida en: ${partsLabel} esperando repuestos, y ${repairLabel} en reparación${testingExtra}.`;
-
-  return sanitizePdfText(`${interventionsSentence}${collaboratorsSentence}${staySentence}`);
-};
-
-const stripMarkdownFormatting = (text: string): string => {
-  return text
-    .replace(/\*\*(.*?)\*\*/g, '$1')
-    .replace(/__(.*?)__/g, '$1')
-    .replace(/(^|\s)\*([^*\n]+)\*(?=\s|[.,;:!?]|$)/g, '$1$2')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/^\s*[-*•]\s+/gm, '')
-    .replace(/\r\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-};
-
-export const polishInterventionSummaryWithAI = async (
-  params: InterventionSummaryParams
-): Promise<string> => {
-  const draftSummary = buildInterventionSummaryParagraph(params);
-
-  const response = await fetch('/api/gemini/polish-summary', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      draftSummary,
-      context: {
-        equipoId: params.entry.equipo_id,
-        taller: params.workshopName,
-        fechaIngreso: params.fechaIngresoFormatted,
-        fechaFin: params.fechaFinFormatted,
-        diasRepuestos: Math.max(0, Math.round(params.partsWaitDays || 0)),
-        diasReparacion: Math.max(0, Math.round(params.repairDays || 0)),
-        diasPrueba: Math.max(0, Math.round(params.testingDays || 0)),
-        fallaInicial: params.entry.informe_fallas || '',
-        observaciones: params.entry.observaciones || '',
-        avances: params.sortedActions.map((a) => ({
-          fecha: a.fecha_accion || '',
-          responsable: a.responsable || '',
-          descripcion: a.descripcion || '',
-        })),
-      },
-    }),
-  });
-
-  let payload: any = null;
-  try {
-    payload = await response.json();
-  } catch {
-    payload = null;
+  let staySentence = '';
+  if (safeParts > 0 && safeRepair > 0) {
+    staySentence = `La estadía en taller estuvo dividida en ${partsLabel} esperando repuestos y ${repairLabel} en reparación${testingExtra}.`;
+  } else if (safeParts === 0 && safeRepair > 0) {
+    staySentence = `La permanencia total estuvo dividida en ${partsLabel} esperando repuestos y ${repairLabel} en reparación efectiva${testingExtra}.`;
+  } else {
+    staySentence = `En cuanto a la distribución temporal, la estadía registró ${partsLabel} esperando repuestos y ${repairLabel} en reparación${testingExtra}.`;
   }
 
-  if (!response.ok || !payload?.summary || typeof payload.summary !== 'string') {
-    const serverMsg = payload?.error || `Error del servidor (${response.status})`;
-    throw new Error(`No se pudo corregir el resumen con IA: ${serverMsg}`);
+  // Cierre coherente según estado actual y observaciones finales
+  let closingSentence = isOperative
+    ? ` Concluidas las tareas previstas, la unidad recuperó su condición operativa el ${fechaFinFormatted}.`
+    : ` A la fecha de emisión de este informe, el equipo continúa bajo seguimiento dentro del taller.`;
+
+  if (remarksText) {
+    closingSentence += ` Como observación final, se dejó constancia de lo siguiente: ${remarksText}.`;
   }
 
-  const cleanedParagraphs = stripMarkdownFormatting(payload.summary)
-    .split(/\n+/)
-    .map((p) => sanitizePdfText(p))
-    .filter(Boolean);
+  // Selección entre los 3 textos alternativos según la información disponible:
+  // ALTERNATIVA 1: Intervención completa con falla inicial identificada y avances técnicos registrados
+  if (faultText && grouped.totalSegments > 0) {
+    const p1 = `Entre los días ${fechaIngresoFormatted} y ${fechaFinFormatted}, el equipo ${entry.equipo_id} permaneció en ${workshopPhrase} tras ingresar debido a ${faultText}. Durante ese período se llevaron a cabo las intervenciones correspondientes a ${grouped.combinedNarrative}.`;
+    const p2Parts = [collaboratorsSentence, `${staySentence}${closingSentence}`].filter(Boolean);
+    return sanitizePdfText(`${p1}\n\n${p2Parts.join(' ')}`);
+  }
 
-  return cleanedParagraphs.join('\n\n');
+  // ALTERNATIVA 2: Intervención con avances técnicos registrados (sin detalle previo de falla inicial)
+  if (grouped.totalSegments > 0) {
+    const collabInline = collaboratorsSentence ? ` ${collaboratorsSentence}` : '';
+    const p1 = `Entre los días ${fechaIngresoFormatted} y ${fechaFinFormatted}, durante la permanencia del equipo ${entry.equipo_id} en ${workshopPhrase}, se desarrollaron y documentaron acciones vinculadas a ${grouped.combinedNarrative}.${collabInline}`;
+    const p2 = `${staySentence}${closingSentence}`;
+    return sanitizePdfText(`${p1}\n\n${p2}`);
+  }
+
+  // ALTERNATIVA 3: Sin avances técnicos individuales detallados (solo fechas, falla/observaciones y distribución de estadía)
+  const reasonClause = faultText
+    ? `tras su ingreso por ${faultText}, sin registrarse avances técnicos adicionales en la planilla de seguimiento`
+    : `sin haberse detallado avances técnicos individuales durante ese lapso`;
+  const collabInline = collaboratorsSentence ? ` ${collaboratorsSentence}` : '';
+  const p1 = `Entre los días ${fechaIngresoFormatted} y ${fechaFinFormatted}, se registró la estadía del equipo ${entry.equipo_id} en ${workshopPhrase} ${reasonClause}.${collabInline}`;
+  const p2 = `${staySentence}${closingSentence}`;
+  return sanitizePdfText(`${p1}\n\n${p2}`);
 };

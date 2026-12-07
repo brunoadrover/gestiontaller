@@ -19,7 +19,7 @@ import {
   getPartsWaitDays,
   getTestingDays
 } from './realCostHelper';
-import { polishInterventionSummaryWithAI } from './interventionSummaryHelper';
+import { buildInterventionSummaryParagraph } from './interventionSummaryHelper';
 
 export interface FlujoFondoReportRow {
   mes: number;
@@ -893,7 +893,7 @@ export const exportEquipmentInterventionsPDF = async (
 
   costY += 3;
 
-  const summaryParagraph = await polishInterventionSummaryWithAI({
+  const summaryParagraph = buildInterventionSummaryParagraph({
     entry,
     workshopName: getWorkshopName(entry.equipo_id, eq),
     sortedActions,

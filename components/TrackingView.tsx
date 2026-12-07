@@ -1038,14 +1038,14 @@ const TrackingView: React.FC<TrackingViewProps> = ({ entries, refreshData, equip
   return (
     <div className="space-y-6">
       {pdfExportError && (
-        <div className="bg-red-50 border border-red-200 text-red-800 px-4 py-3 rounded-xl flex items-center justify-between gap-3 shadow-sm">
-          <div className="flex items-center gap-2 text-xs font-bold">
-            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+        <div className="fixed bottom-5 right-5 z-[80] max-w-md bg-red-50 border-2 border-red-300 text-red-900 px-4 py-3.5 rounded-2xl flex items-start justify-between gap-3 shadow-2xl animate-in fade-in slide-in-from-bottom-4 duration-200">
+          <div className="flex items-start gap-2.5 text-xs font-bold leading-relaxed">
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
             <span>{pdfExportError}</span>
           </div>
           <button
             onClick={() => setPdfExportError(null)}
-            className="text-red-500 hover:text-red-700 p-1 rounded-lg"
+            className="text-red-500 hover:text-red-700 p-1 rounded-lg shrink-0"
             title="Cerrar aviso"
           >
             <X className="w-4 h-4" />
